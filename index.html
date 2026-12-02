@@ -99,7 +99,7 @@
   <div class="card">
     <span class="step-badge">Step 1</span>
     <h2>Timetable Excel File & Day</h2>
-    <p class="subtext">Upload your local <code>.xlsx</code> file (reads <code>Tr_seperate</code>) or load your last saved file.</p>
+    <p class="subtext">Upload your <code>.xlsx</code> file (auto-reads <code>Tr_seperate</code> / <code>daywise</code>) or load your last saved file.</p>
     <div class="row">
       <input type="file" id="excelInput" accept=".xlsx,.xls" />
       <button class="btn btn-outline" id="loadSavedBtn" style="display:none;">Load Last Saved</button>
@@ -118,7 +118,7 @@
         <option value="6">Day 6 (Saturday)</option>
       </select>
     </div>
-    <div id="fileStatus" class="status-bar status-err">No timetable loaded yet. Please choose an Excel file from local storage/Downloads.</div>
+    <div id="fileStatus" class="status-bar status-err">No timetable loaded yet. Please choose an Excel file.</div>
   </div>
 
   <!-- STEP 2 -->
@@ -170,7 +170,7 @@
   <div class="card">
     <span class="step-badge">Step 7</span>
     <h2>Generate Substitution Allotment</h2>
-    <p class="subtext">Applies scheduling rules (zero clashes, PGT/TGT cadre match, class familiarity, Sunita XI B/XII B priority, 1st period & cap rules, compulsory 7 staff, max 3 continuous periods per half, no repeat class).</p>
+    <p class="subtext">Applies all 13 scheduling rules (zero clashes, PGT/TGT cadre match, class familiarity, Sunita XI B/XII B priority, 1st period & cap rules, compulsory 7 staff, max 3 continuous periods per half, no repeat class).</p>
     <div class="row">
       <button class="btn btn-success" id="runAllotmentBtn">Run Substitution Allotment</button>
       <button class="btn btn-outline" id="downloadExcelBtn" disabled>Download Excel (.xlsx)</button>
@@ -220,7 +220,7 @@ function setStatus(msg, isOk) {
   if (jsDay >= 1 && jsDay <= 6) {
     document.getElementById('daySelect').value = String(jsDay);
   }
-  const saved = localStorage.getItem('saved_timetable_v3');
+  const saved = localStorage.getItem('saved_timetable_v4');
   if (saved) {
     document.getElementById('loadSavedBtn').style.display = 'inline-flex';
     try {
@@ -236,7 +236,7 @@ function setStatus(msg, isOk) {
 })();
 
 document.getElementById('loadSavedBtn').addEventListener('click', () => {
-  const saved = localStorage.getItem('saved_timetable_v3');
+  const saved = localStorage.getItem('saved_timetable_v4');
   if (!saved) return alert('No saved file found.');
   const parsed = JSON.parse(saved);
   teachers = parsed.teachers;
@@ -247,9 +247,7 @@ document.getElementById('loadSavedBtn').addEventListener('click', () => {
 });
 
 document.getElementById('clearCacheBtn').addEventListener('click', () => {
-  localStorage.removeItem('saved_timetable_v1');
-  localStorage.removeItem('saved_timetable_v2');
-  localStorage.removeItem('saved_timetable_v3');
+  ['saved_timetable_v1', 'saved_timetable_v2', 'saved_timetable_v3', 'saved_timetable_v4'].forEach(k => localStorage.removeItem(k));
   teachers = {};
   teacherOrder = [];
   absentSet.clear(); excludeSet.clear(); freeOverrides = {};
@@ -258,78 +256,130 @@ document.getElementById('clearCacheBtn').addEventListener('click', () => {
   refreshAllUI();
 });
 
+function cleanCell(val) {
+  if (val === null || val === undefined) return null;
+  const s = String(val).trim();
+  if (s === '' || s === '0') return null;
+  return s;
+}
+
 function parseWorkbookData(wb, fileName) {
-  const candidateSheets = [
-    ...wb.SheetNames.filter(s => s.trim().toLowerCase().includes('tr_seperate')),
-    ...wb.SheetNames.filter(s => !s.trim().toLowerCase().includes('tr_seperate'))
-  ];
+  const parsedTeachers = {};
+  const order = [];
+  const postLookup = {};
 
-  let bestOrder = [];
-  let bestTeachers = {};
-  let usedSheet = '';
+  // 1. Check if 'daywise' sheet exists to grab exact PGT/TGT designations
+  const daywiseName = wb.SheetNames.find(s => s.trim().toLowerCase() === 'daywise');
+  if (daywiseName) {
+    const dwRows = XLSX.utils.sheet_to_json(wb.Sheets[daywiseName], { header: 1, defval: null });
+    for (let r = 0; r < dwRows.length; r++) {
+      const row = dwRows[r];
+      if (!row || row.length < 13) continue;
+      const post = row[1] ? String(row[1]).trim().toUpperCase() : '';
+      const dayNum = parseInt(String(row[2] ?? '').trim(), 10);
+      const tName = row[3] ? String(row[3]).trim() : '';
+      if (tName && [1, 2, 3, 4, 5, 6].includes(dayNum) && post) {
+        postLookup[tName.toLowerCase()] = post;
+      }
+    }
+  }
 
-  for (const sName of candidateSheets) {
-    const ws = wb.Sheets[sName];
-    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: null });
-
-    const parsedTeachers = {};
-    const order = [];
+  // 2. Parse Tr_seperate (supports BOTH layouts: [Name, Day, P1..P8] AND [Name, Post, Day, P1..P8])
+  const trName = wb.SheetNames.find(s => s.trim().toLowerCase().includes('tr_seperate'));
+  if (trName) {
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[trName], { header: 1, defval: null });
     let currName = null;
-    let currPost = 'TGT';
+    let currPost = '';
 
     for (let r = 0; r < rows.length; r++) {
       const row = rows[r];
       if (!row || row.length < 3) continue;
+
       const colA = row[0] !== null && row[0] !== undefined ? String(row[0]).trim() : '';
       const colB = row[1] !== null && row[1] !== undefined ? String(row[1]).trim() : '';
-      const colC = row[2];
+      const colC = row[2] !== null && row[2] !== undefined ? String(row[2]).trim() : '';
 
-      if (colA && !['t.name', 'name', 'teacher', 'type of leave'].includes(colA.toLowerCase())) {
+      if (colA && !['t.name', 'name', 'teacher'].includes(colA.toLowerCase())) {
         currName = colA;
       }
-      if (colB && !['post', 'designation', 'absentee teacher name'].includes(colB.toLowerCase())) {
-        currPost = colB;
-      }
 
-      const dayNum = parseInt(String(colC ?? '').trim(), 10);
-      if (currName && [1, 2, 3, 4, 5, 6].includes(dayNum)) {
-        if (!parsedTeachers[currName]) {
-          parsedTeachers[currName] = {
-            name: currName,
-            post: inferPost(currName, currPost),
+      // Check Layout A: Day is in Col B (index 1), Periods 1-8 start at Col C (index 2)
+      const dayInB = parseInt(colB, 10);
+      // Check Layout B: Post is in Col B (index 1), Day is in Col C (index 2), Periods 1-8 start at Col D (index 3)
+      const dayInC = parseInt(colC, 10);
+
+      if (currName && [1, 2, 3, 4, 5, 6].includes(dayInB) && ['sr.no', 'column1', 'day', '1', '2', '3', '4', '5', '6', ''].includes(colB.toLowerCase()) === false || (currName && [1, 2, 3, 4, 5, 6].includes(dayInB) && (row.length >= 10))) {
+        // Distinguish Layout A vs Layout B:
+        // In Layout A, colB is 1..6 and colC is a class name (like 'XI A' or null), NOT 1..6 day number
+        const isLayoutA = [1, 2, 3, 4, 5, 6].includes(dayInB) && ![1, 2, 3, 4, 5, 6].includes(dayInC);
+        const isLayoutB = !isLayoutA && [1, 2, 3, 4, 5, 6].includes(dayInC);
+
+        if (isLayoutA || isLayoutB) {
+          const dayNum = isLayoutA ? dayInB : dayInC;
+          const startCol = isLayoutA ? 2 : 3;
+          if (isLayoutB && colB && !['post', 'sr.no', 'column1'].includes(colB.toLowerCase())) {
+            currPost = colB;
+          }
+
+          if (!parsedTeachers[currName]) {
+            const pFromLookup = postLookup[currName.toLowerCase()] || '';
+            parsedTeachers[currName] = {
+              name: currName,
+              post: pFromLookup || inferPost(currName, currPost),
+              days: {}
+            };
+            order.push(currName);
+          }
+
+          const periods = [];
+          for (let p = 0; p < 8; p++) {
+            periods.push(cleanCell(row[startCol + p]));
+          }
+          parsedTeachers[currName].days[dayNum] = periods;
+        }
+      }
+    }
+  }
+
+  // 3. Fallback: If Tr_seperate yielded 0 teachers, read from 'daywise' sheet directly
+  if (order.length === 0 && daywiseName) {
+    const dwRows = XLSX.utils.sheet_to_json(wb.Sheets[daywiseName], { header: 1, defval: null });
+    for (let r = 0; r < dwRows.length; r++) {
+      const row = dwRows[r];
+      if (!row || row.length < 13) continue;
+      const post = row[1] ? String(row[1]).trim().toUpperCase() : '';
+      const dayNum = parseInt(String(row[2] ?? '').trim(), 10);
+      const tName = row[3] ? String(row[3]).trim() : '';
+      if (tName && [1, 2, 3, 4, 5, 6].includes(dayNum)) {
+        if (!parsedTeachers[tName]) {
+          parsedTeachers[tName] = {
+            name: tName,
+            post: post || inferPost(tName, ''),
             days: {}
           };
-          order.push(currName);
+          order.push(tName);
         }
         const periods = [];
         for (let p = 0; p < 8; p++) {
-          const val = row[3 + p];
-          periods.push(val !== null && val !== undefined && String(val).trim() !== '' ? String(val).trim() : null);
+          periods.push(cleanCell(row[5 + p]));
         }
-        parsedTeachers[currName].days[dayNum] = periods;
+        parsedTeachers[tName].days[dayNum] = periods;
       }
     }
-
-    if (order.length > bestOrder.length) {
-      bestOrder = order;
-      bestTeachers = parsedTeachers;
-      usedSheet = sName;
-      if (sName.trim().toLowerCase().includes('tr_seperate') && order.length > 0) break;
-    }
   }
 
-  if (bestOrder.length === 0) {
-    return { ok: false, message: `File "${fileName}" opened (Sheets: ${wb.SheetNames.join(', ')}), but 0 Day 1–6 rows were found. If opened from Drive/Cloud, download to local Downloads folder first.` };
+  if (order.length === 0) {
+    return { ok: false, message: `Opened "${fileName}" (Sheets: ${wb.SheetNames.join(', ')}), but no teacher timetable rows matched.` };
   }
 
-  bestOrder.forEach(name => {
-    const t = bestTeachers[name];
+  order.forEach(name => {
+    const t = parsedTeachers[name];
     if (!t.post || t.post.toLowerCase() === 'principal') {
       t.post = inferPostFromClasses(t);
     }
   });
 
-  return { ok: true, teachers: bestTeachers, order: bestOrder, usedSheet };
+  return { ok: true, teachers: parsedTeachers, order, usedSheet: trName || daywiseName };
 }
 
 async function handleFileSelection(file) {
@@ -338,27 +388,11 @@ async function handleFileSelection(file) {
     setStatus('SheetJS library failed to load. Check internet connection and refresh.', false);
     return;
   }
-  setStatus(`Reading "${file.name}" (${file.size} bytes)...`, true);
+  setStatus(`Reading "${file.name}"...`, true);
 
   try {
-    let wb = null;
-    if (file.arrayBuffer) {
-      const buf = await file.arrayBuffer();
-      if (buf && buf.byteLength > 0) {
-        wb = XLSX.read(new Uint8Array(buf), { type: 'array' });
-      }
-    }
-    if (!wb && file.text) {
-      const bin = await file.text();
-      if (bin && bin.length > 0) {
-        wb = XLSX.read(bin, { type: 'binary' });
-      }
-    }
-    if (!wb) {
-      setStatus(`Could not read bytes from "${file.name}". Please download the file to your phone's Download folder and pick it from Files/Downloads.`, false);
-      return;
-    }
-
+    const buf = await file.arrayBuffer();
+    const wb = XLSX.read(new Uint8Array(buf), { type: 'array' });
     const res = parseWorkbookData(wb, file.name);
     if (!res.ok) {
       setStatus(res.message, false);
@@ -370,22 +404,21 @@ async function handleFileSelection(file) {
     absentSet.clear(); excludeSet.clear(); freeOverrides = {};
 
     try {
-      localStorage.setItem('saved_timetable_v3', JSON.stringify({
+      localStorage.setItem('saved_timetable_v4', JSON.stringify({
         fileName: file.name, teachers, teacherOrder
       }));
       document.getElementById('loadSavedBtn').style.display = 'inline-flex';
     } catch (e) {}
 
-    setStatus(`Loaded ${teacherOrder.length} teachers from "${file.name}" (Sheet: ${res.usedSheet}).`, true);
+    setStatus(`Success! Loaded ${teacherOrder.length} teachers from "${file.name}" (${res.usedSheet}).`, true);
     refreshAllUI();
   } catch (err) {
-    setStatus(`Error parsing "${file.name}": ${err.message}. Tip: Save/download the .xlsx file locally on your phone and pick it from Downloads.`, false);
+    setStatus(`Error parsing "${file.name}": ${err.message}`, false);
   }
 }
 
 document.getElementById('excelInput').addEventListener('change', (e) => {
-  const file = e.target.files && e.target.files[0];
-  handleFileSelection(file);
+  handleFileSelection(e.target.files && e.target.files[0]);
 });
 
 function inferPost(name, rawPost) {
@@ -436,54 +469,4 @@ function renderPools() {
 
   const filtered = teacherOrder.filter(name => name.toLowerCase() !== 'hos');
   if (filtered.length === 0) {
-    absPool.innerHTML = '<span class="subtext">No teachers loaded yet.</span>';
-    excPool.innerHTML = '<span class="subtext">No teachers loaded yet.</span>';
-    document.getElementById('absentCount').textContent = '0 selected';
-    document.getElementById('excludeCount').textContent = '0 excluded';
-    return;
-  }
-
-  filtered.forEach(name => {
-    if (name.toLowerCase().includes(qAbs)) {
-      const chip = document.createElement('div');
-      chip.className = 'chip' + (absentSet.has(name) ? ' absent' : '');
-      chip.textContent = name;
-      chip.onclick = () => {
-        if (absentSet.has(name)) absentSet.delete(name);
-        else {
-          absentSet.add(name);
-          excludeSet.delete(name);
-          delete freeOverrides[name];
-        }
-        refreshAllUI();
-      };
-      absPool.appendChild(chip);
-    }
-    if (name.toLowerCase().includes(qExc)) {
-      const chip = document.createElement('div');
-      const isAbs = absentSet.has(name);
-      chip.className = 'chip' + (excludeSet.has(name) ? ' excluded' : '') + (isAbs ? ' disabled' : '');
-      chip.textContent = name;
-      chip.onclick = () => {
-        if (excludeSet.has(name)) excludeSet.delete(name);
-        else excludeSet.add(name);
-        renderPools();
-      };
-      excPool.appendChild(chip);
-    }
-  });
-
-  document.getElementById('absentCount').textContent = `${absentSet.size} selected`;
-  document.getElementById('excludeCount').textContent = `${excludeSet.size} excluded`;
-}
-
-function renderFreeTeacherDropdown() {
-  const sel = document.getElementById('freeTeacherSelect');
-  const current = sel.value;
-  sel.innerHTML = '<option value="">-- Choose Present Teacher --</option>';
-  teacherOrder.forEach(name => {
-    if (name.toLowerCase() === 'hos' || absentSet.has(name)) return;
-    const opt = document.createElement('option');
-    opt.value = name;
-    opt.textContent = name;
-    
+    absPool.i
